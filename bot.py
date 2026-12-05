@@ -41,7 +41,10 @@ load_dotenv()
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 TMDB_API_KEY = os.getenv("TMDB_API_KEY", "")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
+# Model band ho jaye (404) to bot khud agla model try karke yaad rakhta hai
+MODEL_CHAIN = ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash",
+               "gemini-3.5-flash-lite", "gemini-2.5-flash"]
 
 CHANNEL_IDS = [c.strip() for c in os.getenv("CHANNEL_IDS", os.getenv("CHANNEL_ID", "")).split(",") if c.strip()]
 ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",")
@@ -128,11 +131,41 @@ def cfg_times():
     return [t for t in times if valid_time(t)]
 
 
+def cfg_every() -> int:
+    """Har N ghante posting (0 = band, fixed POST_TIMES use honge)."""
+    try:
+        return max(0, int(get_setting("every_hours", os.getenv("POST_EVERY_HOURS", "1"))))
+    except ValueError:
+        return 0
+
+
+def _mins(t: str) -> int:
+    h, m = t.split(":")
+    return int(h) * 60 + int(m)
+
+
+def time_in_range(now: str, start: str, end: str) -> bool:
+    n, a, b = _mins(now), _mins(start), _mins(end)
+    return (a <= n < b) if a <= b else (n >= a or n < b)
+
+
+def in_quiet() -> bool:
+    q = get_setting("quiet", os.getenv("QUIET_HOURS", ""))
+    m = re.fullmatch(r"(\d{1,2}:\d{2})-(\d{1,2}:\d{2})", q or "")
+    if not m or not (valid_time(m.group(1)) and valid_time(m.group(2))):
+        return False
+    return time_in_range(datetime.now(ZoneInfo(TIMEZONE)).strftime("%H:%M"), m.group(1), m.group(2))
+
+
 def cfg_count() -> int:
     try:
         return max(1, int(get_setting("posts_per_slot", ENV_POSTS_PER_SLOT)))
     except ValueError:
         return 5
+
+
+def current_model() -> str:
+    return get_setting("gemini_model", GEMINI_MODEL)
 
 
 def cfg_lang() -> str:
@@ -366,10 +399,13 @@ TITLE: {item['title']}
 SUMMARY: {item['summary']}
 """
     last = None
-    for attempt in range(3):
+    tried = set()
+    for attempt in range(7):
+        model = current_model()
+        tried.add(model)
         try:
             async with session.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                 headers={"x-goog-api-key": GEMINI_API_KEY},
                 json={"contents": [{"parts": [{"text": prompt}]}],
                       "generationConfig": {"responseMimeType": "application/json", "temperature": 0.7}},
@@ -377,7 +413,15 @@ SUMMARY: {item['summary']}
             ) as r:
                 data = await r.json(content_type=None)
             if "candidates" not in data:
-                raise RuntimeError("Gemini: " + str(data)[:200])
+                err = data.get("error") or {}
+                msg = str(err.get("message", ""))
+                if err.get("code") == 404 or "no longer available" in msg:
+                    nxt = next((m for m in [GEMINI_MODEL] + MODEL_CHAIN if m not in tried), None)
+                    if nxt:
+                        log.warning("Model %s unavailable, switching to %s", model, nxt)
+                        set_setting("gemini_model", nxt)
+                        continue
+                raise RuntimeError("Gemini: " + str(data)[:300])
             text = data["candidates"][0]["content"]["parts"][0]["text"]
             text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
             obj = json.loads(text)
@@ -536,6 +580,9 @@ async def run_cycle(limit=None, manual=False):
 
 
 async def scheduled_slot():
+    if in_quiet():
+        log.info("Quiet hours, scheduled cycle skip")
+        return
     await run_cycle()
 
 
@@ -587,6 +634,12 @@ def apply_schedule():
     for job in scheduler.get_jobs():
         if job.id.startswith("slot_"):
             job.remove()
+    every = cfg_every()
+    if every > 0:
+        hour = "*" if every == 1 else f"*/{every}"
+        scheduler.add_job(scheduled_slot, CronTrigger(hour=hour, minute=0, timezone=TIMEZONE),
+                          id="slot_every", misfire_grace_time=900, coalesce=True, replace_existing=True)
+        return
     for t in cfg_times():
         hh, mm = t.split(":")
         scheduler.add_job(scheduled_slot, CronTrigger(hour=int(hh), minute=int(mm), timezone=TIMEZONE),
@@ -606,9 +659,12 @@ HELP = """🎬 Movie News Bot - Admin Commands
 /postnow [n] - abhi n posts karo
 /preview - next post ka preview (sirf aapko dikhega)
 /pause , /resume - auto-posting band / chalu
-/settimes 13:00,18:00 - posting time
+/setevery 1 - har 1 ghante posting (off = fixed times)
+/settimes 13:00,18:00 - fixed posting time
+/quiet 00:00-07:00 - is time posting band (off)
 /setcount 5 - har slot me kitni posts
 /setlang Hinglish - Hindi / Hinglish / English
+/setmodel gemini-3.5-flash - Gemini model badlo
 /feeds - feeds ki list
 /addfeed Name|url - nayi feed jodo
 /delfeed 3 - feed number se hatao
@@ -684,8 +740,9 @@ async def handle_update(session, u):
     elif cmd == "/status":
         state = "⏸ Paused" if cfg_paused() else "▶️ Running"
         await say(session, chat,
-                  f"📊 Status: {state}\nTimes: {', '.join(cfg_times())} ({TIMEZONE})\n"
-                  f"Posts/slot: {cfg_count()} | Language: {cfg_lang()}\n"
+                  f"📊 Status: {state}\nSchedule: {('Har %d ghante' % cfg_every()) if cfg_every() else ', '.join(cfg_times())}"
+                  f" ({TIMEZONE}) | Quiet: {get_setting('quiet', os.getenv('QUIET_HOURS', '')) or 'off'}\n"
+                  f"Posts/slot: {cfg_count()} | Language: {cfg_lang()} | Model: {current_model()}\n"
                   f"Channels: {len(CHANNEL_IDS)} | Feeds: {len(cfg_feeds())}\n"
                   f"Next: {next_runs()}\nLast run ({LAST_RUN['time']}): {LAST_RUN['summary']}\n\n"
                   + stats_text())
@@ -706,8 +763,27 @@ async def handle_update(session, u):
         if not times or not all(valid_time(t) for t in times):
             return await say(session, chat, "Format: /settimes 13:00,18:00 (24 ghante, HH:MM)")
         set_setting("post_times", ",".join(times))
+        set_setting("every_hours", "0")
         apply_schedule()
         await say(session, chat, f"✅ Times set: {', '.join(times)}\nNext: {next_runs()}")
+    elif cmd == "/setevery":
+        if arg.lower() == "off":
+            set_setting("every_hours", "0")
+        elif arg.isdigit() and 1 <= int(arg) <= 12:
+            set_setting("every_hours", arg)
+        else:
+            return await say(session, chat, "Format: /setevery 1 (har 1 ghante) ya /setevery off")
+        apply_schedule()
+        await say(session, chat, f"✅ Schedule update. Next: {next_runs()}")
+    elif cmd == "/quiet":
+        ok = re.fullmatch(r"(\d{1,2}:\d{2})-(\d{1,2}:\d{2})", arg)
+        if arg.lower() == "off":
+            set_setting("quiet", "")
+        elif ok and valid_time(ok.group(1)) and valid_time(ok.group(2)):
+            set_setting("quiet", arg)
+        else:
+            return await say(session, chat, "Format: /quiet 00:00-07:00 (is time posting band) ya /quiet off")
+        await say(session, chat, "✅ Quiet hours: " + (get_setting("quiet", "") or "off"))
     elif cmd == "/setcount":
         if not (arg.isdigit() and 1 <= int(arg) <= 30):
             return await say(session, chat, "Format: /setcount 5 (1 se 30)")
@@ -718,6 +794,11 @@ async def handle_update(session, u):
             return await say(session, chat, "Options: Hindi, Hinglish, English")
         set_setting("language", arg.capitalize())
         await say(session, chat, f"✅ Language: {arg.capitalize()}")
+    elif cmd == "/setmodel":
+        if not re.fullmatch(r"[a-z0-9.\-]+", arg.lower() or "!"):
+            return await say(session, chat, "Format: /setmodel gemini-3.5-flash")
+        set_setting("gemini_model", arg.lower())
+        await say(session, chat, f"✅ Gemini model: {arg.lower()}")
     elif cmd == "/feeds":
         await say(session, chat, "📰 Feeds:\n" + "\n".join(f"{i}. {n} - {u}" for i, (n, u) in enumerate(cfg_feeds(), 1)))
     elif cmd == "/addfeed":
@@ -799,7 +880,7 @@ async def main():
                           id="weekly", misfire_grace_time=1800, coalesce=True)
     scheduler.add_job(cleanup_db, CronTrigger(hour=3, minute=0, timezone=TIMEZONE), id="cleanup")
     scheduler.start()
-    log.info("Scheduler: %s (%s), %d posts/slot", cfg_times(), TIMEZONE, cfg_count())
+    log.info("Scheduler: %s (%s), %d posts/slot", ("every %dh" % cfg_every()) if cfg_every() else cfg_times(), TIMEZONE, cfg_count())
 
     app = web.Application()
     app.add_routes([web.get("/", health), web.get("/run", manual_run)])
