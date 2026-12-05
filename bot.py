@@ -1,0 +1,820 @@
+"""
+Movie News Auto-Post Bot  v2 (Advanced)
+
+Features
+- RSS news (Bollywood + Hollywood + South + OTT) -> Gemini rewrite -> Telegram channel(s)
+- Smart ranking (trailer/teaser/box office/release date news ko priority)
+- Smart duplicate detection (same story alag source se aaye to bhi skip)
+- TMDB enrichment: rating, release date, YouTube trailer button
+- Auto category + relevance filter (AI), blacklist words
+- Multiple channels support
+- Weekly "Is Hafte Ki Releases" post (TMDB)
+- Admin commands on Telegram (/status /postnow /preview /pause /settimes ...)
+- Settings DB me save hoti hain (restart ke baad bhi rehti hain)
+- Retry + flood-wait handling, admin ko cycle report, auto DB cleanup
+"""
+import asyncio
+import difflib
+import html
+import itertools
+import json
+import logging
+import os
+import re
+import sqlite3
+import time
+from calendar import timegm
+from datetime import datetime, timedelta
+from urllib.parse import quote
+from zoneinfo import ZoneInfo
+
+import aiohttp
+import feedparser
+from aiohttp import web
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.cron import CronTrigger
+from dotenv import load_dotenv
+
+load_dotenv()
+
+# ============================ CONFIG ============================
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
+TMDB_API_KEY = os.getenv("TMDB_API_KEY", "")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
+
+CHANNEL_IDS = [c.strip() for c in os.getenv("CHANNEL_IDS", os.getenv("CHANNEL_ID", "")).split(",") if c.strip()]
+ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",")
+             if x.lstrip("-").isdigit()}
+
+ENV_LANGUAGE = os.getenv("LANGUAGE", "Hinglish")
+ENV_POST_TIMES = os.getenv("POST_TIMES", "13:00,18:00")
+ENV_POSTS_PER_SLOT = os.getenv("POSTS_PER_SLOT", "5")
+TIMEZONE = os.getenv("TIMEZONE", "Asia/Kolkata")
+MAX_AGE_HOURS = int(os.getenv("MAX_AGE_HOURS", "48"))
+CHANNEL_TAG = os.getenv("CHANNEL_TAG", "")
+ENABLE_TRAILER = os.getenv("ENABLE_TRAILER", "1") == "1"
+WEEKLY_ENABLED = os.getenv("WEEKLY_ENABLED", "1") == "1"
+WEEKLY_DAY = os.getenv("WEEKLY_DAY", "fri")
+WEEKLY_TIME = os.getenv("WEEKLY_TIME", "09:00")
+DB_PATH = os.getenv("DB_PATH", "news.db")
+PORT = int(os.getenv("PORT", "10000"))
+RUN_KEY = os.getenv("RUN_KEY", "")
+
+if not CHANNEL_IDS:
+    raise SystemExit("CHANNEL_ID ya CHANNEL_IDS set karo (.env)")
+
+DEFAULT_FEEDS = [
+    ("Bollywood Hungama", "https://www.bollywoodhungama.com/feed/"),
+    ("Pinkvilla", "https://www.pinkvilla.com/feed"),
+    ("Koimoi", "https://www.koimoi.com/feed/"),
+    ("Variety", "https://variety.com/v/film/feed/"),
+    ("Hollywood Reporter", "https://www.hollywoodreporter.com/c/movies/feed/"),
+    ("Deadline", "https://deadline.com/category/film/feed/"),
+    ("Filmibeat", "https://www.filmibeat.com/rss/filmibeat-fb-all-latest-fb.xml"),
+]
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("movie-news-bot")
+
+
+class MaskSecrets(logging.Filter):
+    def filter(self, record):
+        msg = record.getMessage()
+        for secret in (BOT_TOKEN, GEMINI_API_KEY, TMDB_API_KEY):
+            if secret:
+                msg = msg.replace(secret, "***")
+        record.msg, record.args = msg, ()
+        return True
+
+
+for _h in logging.getLogger().handlers:
+    _h.addFilter(MaskSecrets())
+
+UA = {"User-Agent": "Mozilla/5.0 (compatible; MovieNewsBot/2.0)"}
+run_lock = asyncio.Lock()
+scheduler = None
+TASKS = set()
+LAST_RUN = {"time": "-", "summary": "abhi tak koi run nahi hua"}
+
+# ============================ DB + SETTINGS ============================
+db = sqlite3.connect(DB_PATH)
+db.executescript("""
+CREATE TABLE IF NOT EXISTS posted (key TEXT PRIMARY KEY, ts INTEGER);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS posts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, source TEXT,
+    title TEXT, category TEXT, link TEXT);
+""")
+db.commit()
+
+
+def get_setting(key, default=None):
+    row = db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return row[0] if row else default
+
+
+def set_setting(key, value):
+    db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (key, str(value)))
+    db.commit()
+
+
+def valid_time(t: str) -> bool:
+    return bool(re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", t.strip()))
+
+
+def cfg_times():
+    times = [t.strip() for t in get_setting("post_times", ENV_POST_TIMES).split(",")]
+    return [t for t in times if valid_time(t)]
+
+
+def cfg_count() -> int:
+    try:
+        return max(1, int(get_setting("posts_per_slot", ENV_POSTS_PER_SLOT)))
+    except ValueError:
+        return 5
+
+
+def cfg_lang() -> str:
+    return get_setting("language", ENV_LANGUAGE)
+
+
+def cfg_paused() -> bool:
+    return get_setting("paused", "0") == "1"
+
+
+def cfg_notify() -> bool:
+    return get_setting("notify", "1") == "1"
+
+
+def cfg_blacklist():
+    return [w for w in get_setting("blacklist", "").lower().split(",") if w.strip()]
+
+
+def cfg_feeds():
+    raw = get_setting("feeds")
+    if raw:
+        try:
+            return [tuple(x) for x in json.loads(raw)]
+        except Exception:
+            pass
+    env_feeds = os.getenv("FEEDS", "").strip()
+    if env_feeds:
+        return [tuple(x.split("|", 1)) for x in env_feeds.split(",") if "|" in x]
+    return list(DEFAULT_FEEDS)
+
+
+# ============================ TEXT HELPERS ============================
+STOP = {"the", "a", "an", "of", "to", "in", "on", "for", "and", "is", "at", "with", "from",
+        "its", "his", "her", "new", "film", "movie", "movies", "first", "look", "has", "have"}
+BOOST = {"trailer": 3, "teaser": 3, "box office": 3, "release date": 3, "first look": 2,
+         "collection": 2, "announced": 2, "announces": 2, "ott": 2, "day 1": 2, "opening": 2,
+         "poster": 1, "review": 1, "cast": 1, "biggest": 1}
+
+
+def norm(s: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (s or "").lower()).strip()
+
+
+def tokens(s: str):
+    return {w for w in norm(s).split() if w not in STOP and len(w) > 1}
+
+
+def similar(a: str, b: str) -> bool:
+    ta, tb = tokens(a), tokens(b)
+    common = ta & tb
+    if len(common) >= 3 and len(common) / len(ta | tb) >= 0.6:
+        return True
+    return difflib.SequenceMatcher(None, norm(a), norm(b)).ratio() >= 0.85
+
+
+def score_item(title: str, summary: str) -> int:
+    text = (title + " " + summary).lower()
+    return sum(v for k, v in BOOST.items() if k in text)
+
+
+def clean_text(s: str, limit=1500) -> str:
+    s = re.sub(r"<[^>]+>", " ", s or "")
+    s = html.unescape(re.sub(r"\s+", " ", s)).strip()
+    return s[:limit]
+
+
+def entry_time(e) -> float:
+    t = e.get("published_parsed") or e.get("updated_parsed")
+    return timegm(t) if t else time.time()
+
+
+def entry_image(e) -> str:
+    for key in ("media_content", "media_thumbnail"):
+        for m in e.get(key) or []:
+            if m.get("url"):
+                return m["url"]
+    for l in e.get("links", []):
+        if l.get("rel") == "enclosure" and "image" in (l.get("type") or ""):
+            return l.get("href", "")
+    blob = e.get("summary", "") + " ".join(c.get("value", "") for c in e.get("content", []) or [])
+    m = re.search(r'<img[^>]+src=["\']([^"\']+)', blob)
+    return m.group(1) if m else ""
+
+
+# ============================ DB HELPERS ============================
+def already_posted(*keys) -> bool:
+    return any(k and db.execute("SELECT 1 FROM posted WHERE key=?", (k,)).fetchone() for k in keys)
+
+
+def mark_posted(*keys):
+    for k in keys:
+        if k:
+            db.execute("INSERT OR IGNORE INTO posted VALUES (?,?)", (k, int(time.time())))
+    db.commit()
+
+
+def record_post(item, category):
+    db.execute("INSERT INTO posts (ts, source, title, category, link) VALUES (?,?,?,?,?)",
+               (int(time.time()), item["source"], item["title"], category or "", item["link"]))
+    db.commit()
+    mark_posted(item["link"], norm(item["title"]))
+
+
+def recent_titles(days=3):
+    cutoff = int(time.time()) - days * 86400
+    return [r[0] for r in db.execute("SELECT title FROM posts WHERE ts>?", (cutoff,))]
+
+
+def cleanup_db():
+    now = int(time.time())
+    db.execute("DELETE FROM posted WHERE ts<?", (now - 90 * 86400,))
+    db.execute("DELETE FROM posts WHERE ts<?", (now - 120 * 86400,))
+    db.commit()
+    log.info("DB cleanup done")
+
+
+# ============================ IMAGES / TMDB ============================
+async def og_image(session, url: str) -> str:
+    try:
+        async with session.get(url, headers=UA, timeout=aiohttp.ClientTimeout(total=15)) as r:
+            text = (await r.content.read(200_000)).decode("utf-8", "ignore")
+        m = re.search(r'property=["\']og:image["\'][^>]*content=["\']([^"\']+)', text) or \
+            re.search(r'content=["\']([^"\']+)["\'][^>]*property=["\']og:image["\']', text)
+        return html.unescape(m.group(1)) if m else ""
+    except Exception as ex:
+        log.warning("og:image fail: %s", ex)
+        return ""
+
+
+async def tmdb_lookup(session, movie: str):
+    """Strict match: movie ka rating, release date, poster, trailer. Match na mile to None."""
+    if not (TMDB_API_KEY and movie):
+        return None
+    try:
+        async with session.get("https://api.themoviedb.org/3/search/movie",
+                               params={"api_key": TMDB_API_KEY, "query": movie},
+                               timeout=aiohttp.ClientTimeout(total=15)) as r:
+            data = await r.json(content_type=None)
+        want = norm(movie)
+        best = None
+        for res in data.get("results", [])[:8]:
+            t, o = norm(res.get("title", "")), norm(res.get("original_title", ""))
+            if want in (t, o) or difflib.SequenceMatcher(None, want, t).ratio() >= 0.85:
+                best = res
+                break
+        if not best:
+            return None
+        info = {
+            "id": best["id"],
+            "poster": f"https://image.tmdb.org/t/p/w780{best['poster_path']}" if best.get("poster_path") else "",
+            "rating": best.get("vote_average") if (best.get("vote_count") or 0) >= 50 else None,
+            "date": best.get("release_date") or "",
+            "trailer": "",
+        }
+        if ENABLE_TRAILER:
+            async with session.get(f"https://api.themoviedb.org/3/movie/{best['id']}/videos",
+                                   params={"api_key": TMDB_API_KEY},
+                                   timeout=aiohttp.ClientTimeout(total=15)) as r:
+                v = await r.json(content_type=None)
+            vids = [x for x in v.get("results", [])
+                    if x.get("site") == "YouTube" and x.get("type") in ("Trailer", "Teaser")]
+            vids.sort(key=lambda x: (x.get("type") != "Trailer", not x.get("official")))
+            if vids:
+                info["trailer"] = "https://www.youtube.com/watch?v=" + vids[0]["key"]
+        return info
+    except Exception as ex:
+        log.warning("TMDB fail '%s': %s", movie, ex)
+        return None
+
+
+# ============================ FETCH + RANK NEWS ============================
+async def fetch_feed(session, name, url):
+    try:
+        async with session.get(url, headers=UA, timeout=aiohttp.ClientTimeout(total=20)) as r:
+            raw = await r.read()
+        feed = feedparser.parse(raw)
+        cutoff = time.time() - MAX_AGE_HOURS * 3600
+        blacklist = cfg_blacklist()
+        items = []
+        for e in feed.entries:
+            ts, link = entry_time(e), e.get("link", "")
+            title = clean_text(e.get("title", ""), 300)
+            if not link or not title or ts < cutoff:
+                continue
+            summary = clean_text(e.get("summary", "") or
+                                 " ".join(c.get("value", "") for c in e.get("content", []) or []))
+            low = (title + " " + summary).lower()
+            if any(w in low for w in blacklist):
+                continue
+            items.append({"source": name, "title": title, "link": link, "ts": ts,
+                          "summary": summary, "image": entry_image(e),
+                          "score": score_item(title, summary)})
+        items.sort(key=lambda x: (x["score"], x["ts"]), reverse=True)
+        log.info("%s: %d fresh items", name, len(items))
+        return items
+    except Exception as ex:
+        log.warning("Feed fail %s: %s", name, ex)
+        return []
+
+
+async def collect_candidates(session):
+    results = await asyncio.gather(*(fetch_feed(session, n, u) for n, u in cfg_feeds()))
+    mixed = [x for x in itertools.chain.from_iterable(itertools.zip_longest(*results)) if x]
+    seen_titles = recent_titles()
+    out = []
+    for it in mixed:
+        if already_posted(it["link"], norm(it["title"])):
+            continue
+        if any(similar(it["title"], t) for t in seen_titles):
+            continue
+        out.append(it)
+        seen_titles.append(it["title"])  # isi batch me same story dobara na aaye
+    return out
+
+
+# ============================ AI REWRITE ============================
+async def rewrite(session, item):
+    prompt = f"""You are the editor of a Telegram movie news channel.
+Write in {cfg_lang()}. Rewrite the news below COMPLETELY in your own words (never copy sentences).
+Use only facts present in the input. Do not invent anything. Keep it catchy and easy to read.
+
+Return ONLY valid JSON:
+{{"headline": "short catchy headline with 1 emoji",
+  "body": "2-4 short sentences",
+  "movie": "main movie name if clearly mentioned else empty string",
+  "category": "one of: Bollywood, Hollywood, South, OTT, Other",
+  "relevant": true or false (false ONLY if the item is not about films, web series, OTT or the film industry),
+  "hashtags": ["#tag1", "#tag2", "#tag3"]}}
+
+TITLE: {item['title']}
+SUMMARY: {item['summary']}
+"""
+    last = None
+    for attempt in range(3):
+        try:
+            async with session.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+                headers={"x-goog-api-key": GEMINI_API_KEY},
+                json={"contents": [{"parts": [{"text": prompt}]}],
+                      "generationConfig": {"responseMimeType": "application/json", "temperature": 0.7}},
+                timeout=aiohttp.ClientTimeout(total=60),
+            ) as r:
+                data = await r.json(content_type=None)
+            if "candidates" not in data:
+                raise RuntimeError("Gemini: " + str(data)[:200])
+            text = data["candidates"][0]["content"]["parts"][0]["text"]
+            text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
+            obj = json.loads(text)
+            return obj[0] if isinstance(obj, list) else obj
+        except Exception as ex:
+            last = ex
+            await asyncio.sleep(3 * (attempt + 1))
+    raise last
+
+
+# ============================ TELEGRAM ============================
+async def tg(session, method, **payload):
+    payload = {k: v for k, v in payload.items() if v is not None}
+    for attempt in range(3):
+        async with session.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", json=payload,
+                                timeout=aiohttp.ClientTimeout(total=70)) as r:
+            data = await r.json(content_type=None)
+        if data.get("ok"):
+            return data
+        if data.get("error_code") == 429 and attempt < 2:
+            wait = (data.get("parameters") or {}).get("retry_after", 5) + 1
+            log.warning("Flood wait %ss", wait)
+            await asyncio.sleep(min(wait, 60))
+            continue
+        raise RuntimeError(f"{method}: {data.get('description', data)}")
+
+
+async def say(session, chat, text, html_mode=False):
+    await tg(session, "sendMessage", chat_id=chat, text=text[:4000],
+             parse_mode="HTML" if html_mode else None,
+             link_preview_options={"is_disabled": True})
+
+
+async def notify(session, text):
+    if not (ADMIN_IDS and cfg_notify()):
+        return
+    for a in ADMIN_IDS:
+        try:
+            await say(session, a, text)
+        except Exception as ex:
+            log.warning("notify fail: %s", ex)
+
+
+def build_caption(ai, item, info):
+    head = html.escape(str(ai.get("headline") or item["title"]))
+    raw_body = str(ai.get("body") or "")
+    tags = html.escape(" ".join(str(t) for t in (ai.get("hashtags") or [])[:4]))
+    meta = []
+    if info and info.get("rating"):
+        meta.append("⭐ %.1f/10" % info["rating"])
+    if info and info.get("date"):
+        meta.append("📅 " + html.escape(info["date"]))
+    cat = str(ai.get("category") or "")
+    if cat and cat.lower() != "other":
+        meta.append("🏷 " + html.escape(cat))
+
+    def assemble(body):
+        parts = ["<b>%s</b>" % head, html.escape(body), "  •  ".join(meta), tags, html.escape(CHANNEL_TAG)]
+        return "\n\n".join(p for p in parts if p)
+
+    cap = assemble(raw_body)
+    while len(cap) > 1024 and len(raw_body) > 40:   # photo caption limit
+        raw_body = raw_body[:-30].rstrip()
+        cap = assemble(raw_body + "...")
+    return cap
+
+
+def build_markup(link, trailer=""):
+    row1 = [{"text": "📰 Read More", "url": link}]
+    if trailer:
+        row1.append({"text": "🎥 Trailer", "url": trailer})
+    row2 = [{"text": "🔗 Share", "url": "https://t.me/share/url?url=" + quote(link, safe="")}]
+    return {"inline_keyboard": [row1, row2]}
+
+
+async def send_to_chat(session, chat_id, caption, image, markup):
+    if image and len(caption) <= 1024:
+        try:
+            await tg(session, "sendPhoto", chat_id=chat_id, photo=image, caption=caption,
+                     parse_mode="HTML", reply_markup=markup)
+            return
+        except Exception as ex:
+            log.warning("sendPhoto failed, text fallback: %s", ex)
+    await tg(session, "sendMessage", chat_id=chat_id, text=caption, parse_mode="HTML",
+             reply_markup=markup, link_preview_options={"is_disabled": True})
+
+
+async def prepare_post(session, item):
+    ai = await rewrite(session, item)
+    if ai.get("relevant") is False:
+        return None
+    info = await tmdb_lookup(session, str(ai.get("movie") or ""))
+    image = item["image"] or await og_image(session, item["link"]) or (info or {}).get("poster", "")
+    return {"ai": ai,
+            "caption": build_caption(ai, item, info),
+            "image": image,
+            "markup": build_markup(item["link"], (info or {}).get("trailer", ""))}
+
+
+async def publish(session, p) -> bool:
+    ok = False
+    for ch in CHANNEL_IDS:
+        try:
+            await send_to_chat(session, ch, p["caption"], p["image"], p["markup"])
+            ok = True
+        except Exception as ex:
+            log.error("Post to %s failed: %s", ch, ex)
+    return ok
+
+
+# ============================ MAIN JOB ============================
+async def run_cycle(limit=None, manual=False):
+    if cfg_paused() and not manual:
+        log.info("Paused, skipping scheduled cycle")
+        return 0
+    if run_lock.locked():
+        log.info("Cycle already running, skip")
+        return 0
+    limit = limit or cfg_count()
+    async with run_lock:
+        posted = skipped = failed = attempts = 0
+        errors = []
+        async with aiohttp.ClientSession() as session:
+            candidates = await collect_candidates(session)
+            log.info("%d new candidates", len(candidates))
+            for item in candidates:
+                if posted >= limit or failed >= 5 or attempts >= limit * 3:
+                    break
+                attempts += 1
+                try:
+                    prepared = await prepare_post(session, item)
+                    if prepared is None:
+                        mark_posted(item["link"], norm(item["title"]))
+                        skipped += 1
+                        continue
+                    if await publish(session, prepared):
+                        record_post(item, prepared["ai"].get("category"))
+                        posted += 1
+                        log.info("Posted (%d/%d): %s", posted, limit, item["title"])
+                        await asyncio.sleep(8)
+                    else:
+                        failed += 1
+                except Exception as ex:
+                    failed += 1
+                    errors.append(str(ex)[:150])
+                    log.error("Post failed '%s': %s", item["title"], ex)
+            summary = f"✅ {posted}/{limit} posted | ⏭ {skipped} skipped | ❌ {failed} failed"
+            if errors:
+                summary += "\nLast error: " + errors[-1]
+            if not candidates:
+                summary += "\nKoi nayi news nahi mili (feeds check karo)"
+            LAST_RUN.update(time=datetime.now(ZoneInfo(TIMEZONE)).strftime("%d %b %H:%M"), summary=summary)
+            await notify(session, "📊 Cycle report\n" + summary)
+        log.info("Cycle done: %s", summary)
+        return posted
+
+
+async def scheduled_slot():
+    await run_cycle()
+
+
+# ============================ WEEKLY RELEASES ============================
+LANG_NAMES = {"hi": "Hindi", "te": "Telugu", "ta": "Tamil", "ml": "Malayalam", "kn": "Kannada",
+              "en": "English", "bn": "Bengali", "mr": "Marathi", "pa": "Punjabi"}
+
+
+async def post_weekly(session):
+    if not TMDB_API_KEY:
+        raise RuntimeError("TMDB_API_KEY set nahi hai")
+    today = datetime.now(ZoneInfo(TIMEZONE)).date()
+    end = today + timedelta(days=7)
+    async with session.get("https://api.themoviedb.org/3/discover/movie", params={
+        "api_key": TMDB_API_KEY, "region": "IN", "with_release_type": "2|3",
+        "release_date.gte": str(today), "release_date.lte": str(end),
+        "sort_by": "popularity.desc", "include_adult": "false"},
+            timeout=aiohttp.ClientTimeout(total=20)) as r:
+        data = await r.json(content_type=None)
+    movies = [m for m in data.get("results", []) if m.get("title")][:8]
+    if not movies:
+        raise RuntimeError("Is hafte koi release nahi mili")
+    lines = ["🎬 <b>Is Hafte Ki Releases</b>", f"<i>{today:%d %b} - {end:%d %b}</i>", ""]
+    for m in movies:
+        try:
+            d = datetime.strptime(m.get("release_date", ""), "%Y-%m-%d").strftime("%a %d %b")
+        except ValueError:
+            d = m.get("release_date", "")
+        code = m.get("original_language", "")
+        lines.append(f"📅 {d} • <b>{html.escape(m['title'])}</b> ({LANG_NAMES.get(code, code.upper())})")
+    if CHANNEL_TAG:
+        lines += ["", html.escape(CHANNEL_TAG)]
+    poster = next((f"https://image.tmdb.org/t/p/w780{m['poster_path']}" for m in movies if m.get("poster_path")), "")
+    for ch in CHANNEL_IDS:
+        await send_to_chat(session, ch, "\n".join(lines), poster, None)
+
+
+async def scheduled_weekly():
+    async with aiohttp.ClientSession() as s:
+        try:
+            await post_weekly(s)
+        except Exception as ex:
+            log.error("Weekly post failed: %s", ex)
+            await notify(s, "❌ Weekly releases post fail: " + str(ex)[:200])
+
+
+# ============================ SCHEDULER ============================
+def apply_schedule():
+    for job in scheduler.get_jobs():
+        if job.id.startswith("slot_"):
+            job.remove()
+    for t in cfg_times():
+        hh, mm = t.split(":")
+        scheduler.add_job(scheduled_slot, CronTrigger(hour=int(hh), minute=int(mm), timezone=TIMEZONE),
+                          id=f"slot_{t}", misfire_grace_time=900, coalesce=True, replace_existing=True)
+
+
+def next_runs() -> str:
+    runs = sorted(j.next_run_time for j in scheduler.get_jobs()
+                  if j.id.startswith("slot_") and j.next_run_time)
+    return ", ".join(r.strftime("%d %b %H:%M") for r in runs[:3]) or "-"
+
+
+# ============================ ADMIN COMMANDS ============================
+HELP = """🎬 Movie News Bot - Admin Commands
+
+/status - bot ki current state
+/postnow [n] - abhi n posts karo
+/preview - next post ka preview (sirf aapko dikhega)
+/pause , /resume - auto-posting band / chalu
+/settimes 13:00,18:00 - posting time
+/setcount 5 - har slot me kitni posts
+/setlang Hinglish - Hindi / Hinglish / English
+/feeds - feeds ki list
+/addfeed Name|url - nayi feed jodo
+/delfeed 3 - feed number se hatao
+/blacklist word1,word2 - in words wali news skip (clear se reset)
+/releases - is hafte ki releases abhi post karo
+/stats - posting stats
+/notify on|off - cycle report on/off
+/id - aapka Telegram ID"""
+
+
+def spawn(coro, chat=None):
+    async def runner():
+        try:
+            await coro
+        except Exception as ex:
+            log.error("Task error: %s", ex)
+            if chat:
+                async with aiohttp.ClientSession() as s:
+                    await say(s, chat, "❌ Error: " + str(ex)[:300])
+    t = asyncio.create_task(runner())
+    TASKS.add(t)
+    t.add_done_callback(TASKS.discard)
+
+
+def stats_text() -> str:
+    tz = ZoneInfo(TIMEZONE)
+    day_start = int(datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+    week = int(time.time()) - 7 * 86400
+    q = lambda sql, *a: db.execute(sql, a).fetchall()
+    today = q("SELECT COUNT(*) FROM posts WHERE ts>=?", day_start)[0][0]
+    wk = q("SELECT COUNT(*) FROM posts WHERE ts>=?", week)[0][0]
+    total = q("SELECT COUNT(*) FROM posts")[0][0]
+    src = q("SELECT source, COUNT(*) c FROM posts WHERE ts>=? GROUP BY source ORDER BY c DESC LIMIT 5", week)
+    cat = q("SELECT category, COUNT(*) c FROM posts WHERE ts>=? AND category!='' GROUP BY category ORDER BY c DESC", week)
+    out = [f"📈 Stats\nAaj: {today} | 7 din: {wk} | Total: {total}"]
+    if src:
+        out.append("Top sources (7d): " + ", ".join(f"{s} ({c})" for s, c in src))
+    if cat:
+        out.append("Categories (7d): " + ", ".join(f"{s} ({c})" for s, c in cat))
+    return "\n".join(out)
+
+
+async def cmd_preview(session, chat):
+    cands = await collect_candidates(session)
+    for item in cands[:4]:
+        p = await prepare_post(session, item)
+        if p:
+            await say(session, chat, "👀 Preview (channel par post nahi hua):")
+            await send_to_chat(session, chat, p["caption"], p["image"], p["markup"])
+            return
+    await say(session, chat, "Preview ke liye koi nayi news nahi mili.")
+
+
+async def handle_update(session, u):
+    m = u.get("message") or {}
+    text = (m.get("text") or "").strip()
+    uid = (m.get("from") or {}).get("id")
+    chat = (m.get("chat") or {}).get("id")
+    if not text.startswith("/") or not chat:
+        return
+    cmd, _, arg = text.partition(" ")
+    cmd, arg = cmd.split("@")[0].lower(), arg.strip()
+
+    if cmd == "/id":
+        return await say(session, chat, f"Aapka Telegram ID: {uid}")
+    if uid not in ADMIN_IDS:
+        if cmd == "/start":
+            await say(session, chat, "🎬 Ye bot channel par movie news post karta hai.")
+        return
+
+    if cmd in ("/start", "/help"):
+        await say(session, chat, HELP)
+    elif cmd == "/status":
+        state = "⏸ Paused" if cfg_paused() else "▶️ Running"
+        await say(session, chat,
+                  f"📊 Status: {state}\nTimes: {', '.join(cfg_times())} ({TIMEZONE})\n"
+                  f"Posts/slot: {cfg_count()} | Language: {cfg_lang()}\n"
+                  f"Channels: {len(CHANNEL_IDS)} | Feeds: {len(cfg_feeds())}\n"
+                  f"Next: {next_runs()}\nLast run ({LAST_RUN['time']}): {LAST_RUN['summary']}\n\n"
+                  + stats_text())
+    elif cmd == "/postnow":
+        n = int(arg) if arg.isdigit() else None
+        await say(session, chat, f"🚀 Posting shuru ({n or cfg_count()} posts)...")
+        spawn(run_cycle(limit=n, manual=True), chat)
+    elif cmd == "/preview":
+        spawn(cmd_preview(session, chat), chat)
+    elif cmd == "/pause":
+        set_setting("paused", "1")
+        await say(session, chat, "⏸ Auto-posting pause. /resume se chalu karo.")
+    elif cmd == "/resume":
+        set_setting("paused", "0")
+        await say(session, chat, "▶️ Auto-posting chalu.")
+    elif cmd == "/settimes":
+        times = [t.strip() for t in arg.split(",") if t.strip()]
+        if not times or not all(valid_time(t) for t in times):
+            return await say(session, chat, "Format: /settimes 13:00,18:00 (24 ghante, HH:MM)")
+        set_setting("post_times", ",".join(times))
+        apply_schedule()
+        await say(session, chat, f"✅ Times set: {', '.join(times)}\nNext: {next_runs()}")
+    elif cmd == "/setcount":
+        if not (arg.isdigit() and 1 <= int(arg) <= 30):
+            return await say(session, chat, "Format: /setcount 5 (1 se 30)")
+        set_setting("posts_per_slot", arg)
+        await say(session, chat, f"✅ Har slot me {arg} posts.")
+    elif cmd == "/setlang":
+        if arg.lower() not in ("hindi", "hinglish", "english"):
+            return await say(session, chat, "Options: Hindi, Hinglish, English")
+        set_setting("language", arg.capitalize())
+        await say(session, chat, f"✅ Language: {arg.capitalize()}")
+    elif cmd == "/feeds":
+        await say(session, chat, "📰 Feeds:\n" + "\n".join(f"{i}. {n} - {u}" for i, (n, u) in enumerate(cfg_feeds(), 1)))
+    elif cmd == "/addfeed":
+        if "|" not in arg or not arg.split("|", 1)[1].strip().startswith("http"):
+            return await say(session, chat, "Format: /addfeed Name|https://site.com/feed")
+        name, url = [x.strip() for x in arg.split("|", 1)]
+        feeds = cfg_feeds() + [(name, url)]
+        set_setting("feeds", json.dumps(feeds))
+        await say(session, chat, f"✅ Feed add hui: {name} (total {len(feeds)})")
+    elif cmd == "/delfeed":
+        feeds = cfg_feeds()
+        if not (arg.isdigit() and 1 <= int(arg) <= len(feeds)):
+            return await say(session, chat, "Format: /delfeed 3 (number /feeds se dekho)")
+        gone = feeds.pop(int(arg) - 1)
+        set_setting("feeds", json.dumps(feeds))
+        await say(session, chat, f"🗑 Hata di: {gone[0]}")
+    elif cmd == "/blacklist":
+        if not arg:
+            return await say(session, chat, "Blacklist: " + (", ".join(cfg_blacklist()) or "khali"))
+        set_setting("blacklist", "" if arg.lower() == "clear" else arg.lower())
+        await say(session, chat, "✅ Blacklist: " + (", ".join(cfg_blacklist()) or "khali"))
+    elif cmd == "/releases":
+        await say(session, chat, "🎬 Releases post ho rahi hain...")
+        spawn(post_weekly(session), chat)
+    elif cmd == "/stats":
+        await say(session, chat, stats_text())
+    elif cmd == "/notify":
+        if arg.lower() not in ("on", "off"):
+            return await say(session, chat, "Format: /notify on ya /notify off")
+        set_setting("notify", "1" if arg.lower() == "on" else "0")
+        await say(session, chat, f"🔔 Cycle report: {arg.lower()}")
+    else:
+        await say(session, chat, "Unknown command. /help dekho.")
+
+
+async def poll_updates():
+    offset = None
+    async with aiohttp.ClientSession() as session:
+        try:
+            await tg(session, "deleteWebhook")
+        except Exception as ex:
+            log.warning("deleteWebhook: %s", ex)
+        log.info("Admin commands active for %d admin(s)", len(ADMIN_IDS))
+        while True:
+            try:
+                data = await tg(session, "getUpdates", offset=offset, timeout=30,
+                                allowed_updates=["message"])
+                for u in data["result"]:
+                    offset = u["update_id"] + 1
+                    try:
+                        await handle_update(session, u)
+                    except Exception as ex:
+                        log.error("Command error: %s", ex)
+            except Exception as ex:
+                log.warning("Polling error: %s", ex)
+                await asyncio.sleep(5)
+
+
+# ============================ WEB (Render health + manual run) ============================
+async def health(_):
+    return web.Response(text="Movie news bot v2 running")
+
+
+async def manual_run(request):
+    if not RUN_KEY or request.query.get("key") != RUN_KEY:
+        return web.Response(status=403, text="forbidden")
+    spawn(run_cycle(manual=True))
+    return web.Response(text="started")
+
+
+async def main():
+    global scheduler
+    scheduler = AsyncIOScheduler(timezone=TIMEZONE)
+    apply_schedule()
+    if WEEKLY_ENABLED and valid_time(WEEKLY_TIME):
+        hh, mm = WEEKLY_TIME.split(":")
+        scheduler.add_job(scheduled_weekly, CronTrigger(day_of_week=WEEKLY_DAY, hour=int(hh), minute=int(mm),
+                                                        timezone=TIMEZONE),
+                          id="weekly", misfire_grace_time=1800, coalesce=True)
+    scheduler.add_job(cleanup_db, CronTrigger(hour=3, minute=0, timezone=TIMEZONE), id="cleanup")
+    scheduler.start()
+    log.info("Scheduler: %s (%s), %d posts/slot", cfg_times(), TIMEZONE, cfg_count())
+
+    app = web.Application()
+    app.add_routes([web.get("/", health), web.get("/run", manual_run)])
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", PORT).start()
+
+    if ADMIN_IDS:
+        spawn(poll_updates())
+        async with aiohttp.ClientSession() as s:
+            await notify(s, "🟢 Movie News Bot start ho gaya. /help dekho.")
+    else:
+        log.info("ADMIN_IDS set nahi hai, admin commands band hain")
+    await asyncio.Event().wait()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

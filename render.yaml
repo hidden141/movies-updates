@@ -1,0 +1,30 @@
+services:
+  - type: web
+    name: movie-news-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: BOT_TOKEN
+        sync: false
+      - key: CHANNEL_ID
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: TMDB_API_KEY
+        sync: false
+      - key: RUN_KEY
+        sync: false
+      - key: ADMIN_IDS
+        sync: false
+      - key: LANGUAGE
+        value: Hinglish
+      - key: POST_TIMES
+        value: "13:00,18:00"
+      - key: POSTS_PER_SLOT
+        value: "5"
+      - key: TIMEZONE
+        value: Asia/Kolkata

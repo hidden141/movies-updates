@@ -1,0 +1,36 @@
+# Movie News Auto-Post Bot v2 (Advanced)
+
+Roz 1 PM aur 6 PM (IST) par latest movie news (Bollywood + Hollywood + South + OTT)
+Gemini se rewrite karke Telegram channel par post karta hai.
+
+## Advanced features
+- Smart ranking: trailer / teaser / box office / release date news pehle
+- Smart duplicate detection (same story alag source se aaye to skip)
+- TMDB: rating, release date, YouTube Trailer button, poster fallback
+- AI category tag + non-movie news auto skip + blacklist words
+- Multiple channels (CHANNEL_IDS=@ch1,@ch2)
+- Weekly "Is Hafte Ki Releases" post (default Friday 9 AM)
+- Admin commands on Telegram (/help dekho)
+- Settings DB me save (restart ke baad bhi rehti hain)
+- Flood-wait retry, Gemini retry, admin ko cycle report, auto DB cleanup
+
+## Setup
+1. BotFather se bot banao, bot ko channel me Admin bana do
+2. `.env.example` ko `.env` banao aur keys bharo
+3. Bot ko /id bhejo, jo ID mile use `ADMIN_IDS` me daalo
+4. `pip install -r requirements.txt` aur `python bot.py`
+
+## Admin commands
+/status /postnow [n] /preview /pause /resume /settimes /setcount /setlang
+/feeds /addfeed /delfeed /blacklist /releases /stats /notify /id
+
+## Render deploy
+- GitHub par push karo (`.env` push mat karna), Render -> Web Service (ya Blueprint)
+- Env Variables me BOT_TOKEN, CHANNEL_ID, GEMINI_API_KEY, TMDB_API_KEY, ADMIN_IDS, RUN_KEY daalo
+- Free plan sleep hota hai: UptimeRobot se URL ko har 5 min ping karo
+- Render free disk temporary hota hai: redeploy par news.db reset ho sakta hai (settings/duplicate
+  history ud sakti hai). Pakka rakhna ho to paid disk ya MongoDB/Postgres use karo.
+- Ek token par sirf ek instance chalao (do instance = Telegram 409 conflict)
+
+## Manual test
+`https://YOUR-APP.onrender.com/run?key=RUN_KEY`
