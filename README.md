@@ -36,9 +36,12 @@ Gemini se rewrite karke Telegram channel par post karta hai.
 `https://YOUR-APP.onrender.com/run?key=RUN_KEY`
 
 ## v2.1 changes
-- **Latest news only**: sabse nayi news pehle (MAX_AGE_HOURS=12), bina date wali news skip.
+- **Post style**: POST_STYLE=buttons (default) = Read More/Trailer/Comments/Share buttons. POST_STYLE=clean = bada poster + chhota caption + hashtags, neeche sirf Telegram ka native "Leave a comment".
+- **Comments button ke liye**: bot ko discussion group me *Admin* banao (taaki wo post ki copy dekh sake).
+- **Latest news only**: sabse nayi news pehle (MAX_AGE_HOURS=360 = max 15 din purani), bina date wali news skip.
 - **💬 Comments button**: har post ke neeche. Iske liye channel se *Discussion group* link karo
   (Channel Settings -> Discussion). Group link na ho to button nahi lagta.
 - **Auto post**: har ghante (POST_EVERY_HOURS=1) + restart ke baad catch-up post.
   Render free plan par bot khud ko har 10 min ping karta hai (RENDER_EXTERNAL_URL auto milta hai).
   Pakka rakhne ke liye UptimeRobot se `https://<app>.onrender.com/` ko 5 min me ping karwa do.
+- **Upcoming only**: UPCOMING_ONLY=1 (default) - trailer/teaser/first look/release date/announcement wali news hi post hoti hai; box office/review skip. Telegram me `/upcoming on|off` se badlo.

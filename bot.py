@@ -54,8 +54,12 @@ ENV_LANGUAGE = os.getenv("LANGUAGE", "Hinglish")
 ENV_POST_TIMES = os.getenv("POST_TIMES", "13:00,18:00")
 ENV_POSTS_PER_SLOT = os.getenv("POSTS_PER_SLOT", "5")
 TIMEZONE = os.getenv("TIMEZONE", "Asia/Kolkata")
-MAX_AGE_HOURS = int(os.getenv("MAX_AGE_HOURS", "12"))   # sirf itne ghante tak purani news post hogi
+MAX_AGE_HOURS = int(os.getenv("MAX_AGE_HOURS", "360"))   # 360 = 15 din; isse purani news kabhi post nahi hogi (nayi pehle aati hai)
 BOOST_MINUTES = 20   # ranking me 1 boost point = 20 min "fresher" (freshness hamesha upar rehti hai)
+# clean = sirf poster + chhota caption + hashtags (comments Telegram ka apna "Leave a comment")
+# buttons = purani style (Read More / Trailer / Comments / Share buttons)
+POST_STYLE = os.getenv("POST_STYLE", "buttons").lower()
+CLEAN = POST_STYLE != "buttons"
 KEEPALIVE_URL = os.getenv("RENDER_EXTERNAL_URL", os.getenv("KEEPALIVE_URL", ""))
 CATCHUP_HOURS = int(os.getenv("CATCHUP_HOURS", "2"))    # restart par itne ghante se post nahi hui to turant post
 CHANNEL_TAG = os.getenv("CHANNEL_TAG", "")
@@ -229,6 +233,27 @@ def rank_key(it) -> float:
     return it["ts"] + it["score"] * BOOST_MINUTES * 60
 
 
+UP_RE = re.compile(r"upcoming|coming soon|release date|releasing|to release|will release|set to (release|hit|premiere)|"
+                   r"slated|trailer|teaser|first[- ]look|motion poster|announce|ott (release|debut|premiere)|"
+                   r"to stream|streaming (on|from)|premiere|go(es)? on floors|shooting (begins|starts|commences)|"
+                   r"to hit (theatres|theaters|screens|cinemas)|in (theatres|theaters|cinemas) (from|on)|"
+                   r"releases on|release on|sequel|part 2|first poster|cast(ed|ing)? as|\b202[7-9]\b")
+STRONG_RE = re.compile(r"trailer|teaser|first[- ]look|release date|upcoming|coming soon|announce")
+OLD_RE = re.compile(r"box office|collection|day \d+|review|crosses|crore club|worldwide gross|opening weekend")
+
+
+def is_upcoming(title: str, summary: str) -> bool:
+    """Upcoming-movie news hai? (trailer/teaser/release date/announcement...)"""
+    text = (title + " " + summary).lower()
+    if not UP_RE.search(text):
+        return False
+    return bool(STRONG_RE.search(text)) or not OLD_RE.search(title.lower())
+
+
+def cfg_upcoming() -> bool:
+    return get_setting("upcoming_only", os.getenv("UPCOMING_ONLY", "1")) == "1"
+
+
 def score_item(title: str, summary: str) -> int:
     text = (title + " " + summary).lower()
     return sum(v for k, v in BOOST.items() if k in text)
@@ -279,7 +304,7 @@ def record_post(item, category):
     mark_posted(item["link"], norm(item["title"]))
 
 
-def recent_titles(days=3):
+def recent_titles(days=16):
     cutoff = int(time.time()) - days * 86400
     return [r[0] for r in db.execute("SELECT title FROM posts WHERE ts>?", (cutoff,))]
 
@@ -365,6 +390,8 @@ async def fetch_feed(session, name, url):
             low = (title + " " + summary).lower()
             if any(w in low for w in blacklist):
                 continue
+            if cfg_upcoming() and not is_upcoming(title, summary):
+                continue
             items.append({"source": name, "title": title, "link": link, "ts": ts,
                           "summary": summary, "image": entry_image(e),
                           "score": score_item(title, summary)})
@@ -398,11 +425,12 @@ Use only facts present in the input. Do not invent anything. Keep it catchy and 
 
 Return ONLY valid JSON:
 {{"headline": "short catchy headline with 1 emoji",
-  "body": "2-4 short sentences",
+  "body": "{'1-2 short punchy lines (max 220 characters)' if CLEAN else '2-4 short sentences'}",
   "movie": "main movie name if clearly mentioned else empty string",
   "category": "one of: Bollywood, Hollywood, South, OTT, Other",
+  "upcoming": true or false (true if the news is about an UPCOMING / not-yet-released film or series: trailer, teaser, first look, poster, release date, announcement, casting, shooting update, OTT release date; false if it is about an already released film like box office, review, past events),
   "relevant": true or false (false ONLY if the item is not about films, web series, OTT or the film industry),
-  "hashtags": ["#tag1", "#tag2", "#tag3"]}}
+  "hashtags": ["#MovieNameWithoutSpaces", "#tag2", "#tag3"]}}
 
 TITLE: {item['title']}
 SUMMARY: {item['summary']}
@@ -488,7 +516,10 @@ def build_caption(ai, item, info):
         meta.append("🏷 " + html.escape(cat))
 
     def assemble(body):
-        parts = ["<b>%s</b>" % head, html.escape(body), "  •  ".join(meta), tags, html.escape(CHANNEL_TAG)]
+        if CLEAN:   # poster-style: headline + short line + hashtags (screenshot jaisa)
+            parts = [head + "\n" + html.escape(body), tags, html.escape(CHANNEL_TAG)]
+        else:
+            parts = ["<b>%s</b>" % head, html.escape(body), "  •  ".join(meta), tags, html.escape(CHANNEL_TAG)]
         return "\n\n".join(p for p in parts if p)
 
     cap = assemble(raw_body)
@@ -499,6 +530,8 @@ def build_caption(ai, item, info):
 
 
 def build_markup(link, trailer="", comment_url=""):
+    if CLEAN:
+        return None
     row1 = [{"text": "📰 Read More", "url": link}]
     if trailer:
         row1.append({"text": "🎥 Trailer", "url": trailer})
@@ -509,29 +542,48 @@ def build_markup(link, trailer="", comment_url=""):
     return {"inline_keyboard": [row1, row2]}
 
 
-_LINKED = {}
+_CHINFO = {}   # channel -> {"id":..., "gid":..., "gname":...}
+FWD = {}       # (channel_numeric_id, channel_msg_id) -> (group_id, group_msg_id)
 
 
-async def has_discussion(session, chat_id) -> bool:
-    """Channel se discussion group linked hai? (tabhi comments chalte hain)"""
-    if chat_id not in _LINKED:
+async def channel_info(session, chat_id):
+    """Channel ka numeric id + linked discussion group (id, username)."""
+    if chat_id not in _CHINFO:
         try:
-            data = await tg(session, "getChat", chat_id=chat_id)
-            _LINKED[chat_id] = bool(data["result"].get("linked_chat_id"))
+            r = (await tg(session, "getChat", chat_id=chat_id))["result"]
+            info = {"id": r["id"], "gid": r.get("linked_chat_id"), "gname": ""}
+            if info["gid"]:
+                try:
+                    g = (await tg(session, "getChat", chat_id=info["gid"]))["result"]
+                    info["gname"] = g.get("username", "")
+                except Exception:
+                    pass
+            else:
+                log.warning("%s se discussion group linked nahi hai - Comments button nahi lagega", chat_id)
+            _CHINFO[chat_id] = info
         except Exception as ex:
             log.warning("getChat fail %s: %s", chat_id, ex)
-            return False
-        if not _LINKED[chat_id]:
-            log.warning("%s se discussion group linked nahi hai - Comments button nahi lagega", chat_id)
-    return _LINKED[chat_id]
+            return None
+    return _CHINFO[chat_id]
 
 
-def comment_link(chat_id, msg_id) -> str:
-    c = str(chat_id)
-    if c.startswith("@"):
-        return f"https://t.me/{c[1:]}/{msg_id}?comment=1"
-    if c.startswith("-100"):
-        return f"https://t.me/c/{c[4:]}/{msg_id}?comment=1"
+def thread_link(gid, gname, fwd_id) -> str:
+    """Discussion group me us post ki copy ka comment thread."""
+    if gname:
+        return f"https://t.me/{gname}/{fwd_id}?thread={fwd_id}"
+    return f"https://t.me/c/{str(gid)[4:]}/{fwd_id}?thread={fwd_id}"
+
+
+async def find_comment_url(session, ch, msg_id, wait=25) -> str:
+    info = await channel_info(session, ch)
+    if not info or not info["gid"]:
+        return ""
+    for _ in range(wait):
+        hit = FWD.get((info["id"], msg_id))
+        if hit:
+            return thread_link(hit[0], info["gname"], hit[1])
+        await asyncio.sleep(1)
+    log.warning("Discussion group me post ki copy nahi mili (bot ko group me admin banao)")
     return ""
 
 
@@ -553,8 +605,14 @@ async def prepare_post(session, item):
     ai = await rewrite(session, item)
     if ai.get("relevant") is False:
         return None
+    if cfg_upcoming() and ai.get("upcoming") is False:
+        return None
     info = await tmdb_lookup(session, str(ai.get("movie") or ""))
-    image = item["image"] or await og_image(session, item["link"]) or (info or {}).get("poster", "")
+    poster = (info or {}).get("poster", "")
+    if CLEAN and poster:
+        image = poster   # bada vertical poster (TMDB)
+    else:
+        image = item["image"] or await og_image(session, item["link"]) or poster
     return {"ai": ai,
             "caption": build_caption(ai, item, info),
             "image": image,
@@ -572,15 +630,17 @@ async def publish(session, p) -> bool:
         except Exception as ex:
             log.error("Post to %s failed: %s", ch, ex)
             continue
-        # post ke baad 💬 Comments button jodo (message_id ab pata hai)
-        try:
-            if await has_discussion(session, ch):
-                url = comment_link(ch, msg_id)
-                if url:
-                    await tg(session, "editMessageReplyMarkup", chat_id=ch, message_id=msg_id,
-                             reply_markup=build_markup(p["link"], p["trailer"], url))
-        except Exception as ex:
-            log.warning("Comments button add fail %s: %s", ch, ex)
+        # post ke baad 💬 Comments button jodo (discussion group wali copy ka asli link)
+        if not CLEAN:
+            async def add_btn(ch=ch, msg_id=msg_id, p=p):
+                try:
+                    url = await find_comment_url(session, ch, msg_id)
+                    if url:
+                        await tg(session, "editMessageReplyMarkup", chat_id=ch, message_id=msg_id,
+                                 reply_markup=build_markup(p["link"], p["trailer"], url))
+                except Exception as ex:
+                    log.warning("Comments button add fail %s: %s", ch, ex)
+            await add_btn()
     return ok
 
 
@@ -600,7 +660,7 @@ async def run_cycle(limit=None, manual=False):
             candidates = await collect_candidates(session)
             log.info("%d new candidates", len(candidates))
             for item in candidates:
-                if posted >= limit or failed >= 5 or attempts >= limit * 3:
+                if posted >= limit or failed >= 5 or attempts >= limit * 4:
                     break
                 attempts += 1
                 try:
@@ -722,6 +782,7 @@ HELP = """🎬 Movie News Bot - Admin Commands
 /delfeed 3 - feed number se hatao
 /blacklist word1,word2 - in words wali news skip (clear se reset)
 /releases - is hafte ki releases abhi post karo
+/upcoming on|off - sirf upcoming movies ki news (default on)
 /stats - posting stats
 /notify on|off - cycle report on/off
 /id - aapka Telegram ID"""
@@ -772,6 +833,13 @@ async def cmd_preview(session, chat):
 
 async def handle_update(session, u):
     m = u.get("message") or {}
+    if m.get("is_automatic_forward"):
+        o = m.get("forward_origin") or {}
+        if o.get("type") == "channel":
+            FWD[(o["chat"]["id"], o["message_id"])] = ((m.get("chat") or {}).get("id"), m["message_id"])
+            if len(FWD) > 500:
+                FWD.pop(next(iter(FWD)))
+        return
     text = (m.get("text") or "").strip()
     uid = (m.get("from") or {}).get("id")
     chat = (m.get("chat") or {}).get("id")
@@ -875,6 +943,11 @@ async def handle_update(session, u):
     elif cmd == "/releases":
         await say(session, chat, "🎬 Releases post ho rahi hain...")
         spawn(post_weekly(session), chat)
+    elif cmd == "/upcoming":
+        if arg.lower() not in ("on", "off"):
+            return await say(session, chat, "Format: /upcoming on ya /upcoming off (abhi: %s)" % ("on" if cfg_upcoming() else "off"))
+        set_setting("upcoming_only", "1" if arg.lower() == "on" else "0")
+        await say(session, chat, f"🎬 Sirf upcoming news: {arg.lower()}")
     elif cmd == "/stats":
         await say(session, chat, stats_text())
     elif cmd == "/notify":
@@ -964,7 +1037,7 @@ async def main():
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
 
     spawn(catch_up())
-    if ADMIN_IDS:
+    if ADMIN_IDS or not CLEAN:   # buttons style me comment link ke liye updates padhna zaroori hai
         spawn(poll_updates())
         async with aiohttp.ClientSession() as s:
             await notify(s, "🟢 Movie News Bot start ho gaya. /help dekho.")

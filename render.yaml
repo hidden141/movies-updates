@@ -25,7 +25,7 @@ services:
       - key: POST_EVERY_HOURS
         value: "1"
       - key: MAX_AGE_HOURS
-        value: "12"
+        value: "360"
       - key: POSTS_PER_SLOT
         value: "5"
       - key: TIMEZONE
