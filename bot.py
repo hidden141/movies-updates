@@ -54,7 +54,10 @@ ENV_LANGUAGE = os.getenv("LANGUAGE", "Hinglish")
 ENV_POST_TIMES = os.getenv("POST_TIMES", "13:00,18:00")
 ENV_POSTS_PER_SLOT = os.getenv("POSTS_PER_SLOT", "5")
 TIMEZONE = os.getenv("TIMEZONE", "Asia/Kolkata")
-MAX_AGE_HOURS = int(os.getenv("MAX_AGE_HOURS", "48"))
+MAX_AGE_HOURS = int(os.getenv("MAX_AGE_HOURS", "12"))   # sirf itne ghante tak purani news post hogi
+BOOST_MINUTES = 20   # ranking me 1 boost point = 20 min "fresher" (freshness hamesha upar rehti hai)
+KEEPALIVE_URL = os.getenv("RENDER_EXTERNAL_URL", os.getenv("KEEPALIVE_URL", ""))
+CATCHUP_HOURS = int(os.getenv("CATCHUP_HOURS", "2"))    # restart par itne ghante se post nahi hui to turant post
 CHANNEL_TAG = os.getenv("CHANNEL_TAG", "")
 ENABLE_TRAILER = os.getenv("ENABLE_TRAILER", "1") == "1"
 WEEKLY_ENABLED = os.getenv("WEEKLY_ENABLED", "1") == "1"
@@ -94,7 +97,7 @@ class MaskSecrets(logging.Filter):
 for _h in logging.getLogger().handlers:
     _h.addFilter(MaskSecrets())
 
-UA = {"User-Agent": "Mozilla/5.0 (compatible; MovieNewsBot/2.0)"}
+UA = {"User-Agent": "Mozilla/5.0 (compatible; MovieNewsBot/2.1)"}
 run_lock = asyncio.Lock()
 scheduler = None
 TASKS = set()
@@ -221,6 +224,11 @@ def similar(a: str, b: str) -> bool:
     return difflib.SequenceMatcher(None, norm(a), norm(b)).ratio() >= 0.85
 
 
+def rank_key(it) -> float:
+    """Latest news pehle; trailer/box-office jaisi news ko thoda sa edge."""
+    return it["ts"] + it["score"] * BOOST_MINUTES * 60
+
+
 def score_item(title: str, summary: str) -> int:
     text = (title + " " + summary).lower()
     return sum(v for k, v in BOOST.items() if k in text)
@@ -234,7 +242,9 @@ def clean_text(s: str, limit=1500) -> str:
 
 def entry_time(e) -> float:
     t = e.get("published_parsed") or e.get("updated_parsed")
-    return timegm(t) if t else time.time()
+    if not t:
+        return 0   # date nahi to news ko fresh nahi maanenge (purani news se bachne ke liye)
+    return min(timegm(t), time.time())
 
 
 def entry_image(e) -> str:
@@ -358,7 +368,6 @@ async def fetch_feed(session, name, url):
             items.append({"source": name, "title": title, "link": link, "ts": ts,
                           "summary": summary, "image": entry_image(e),
                           "score": score_item(title, summary)})
-        items.sort(key=lambda x: (x["score"], x["ts"]), reverse=True)
         log.info("%s: %d fresh items", name, len(items))
         return items
     except Exception as ex:
@@ -368,7 +377,7 @@ async def fetch_feed(session, name, url):
 
 async def collect_candidates(session):
     results = await asyncio.gather(*(fetch_feed(session, n, u) for n, u in cfg_feeds()))
-    mixed = [x for x in itertools.chain.from_iterable(itertools.zip_longest(*results)) if x]
+    mixed = sorted(itertools.chain.from_iterable(results), key=rank_key, reverse=True)
     seen_titles = recent_titles()
     out = []
     for it in mixed:
@@ -489,24 +498,55 @@ def build_caption(ai, item, info):
     return cap
 
 
-def build_markup(link, trailer=""):
+def build_markup(link, trailer="", comment_url=""):
     row1 = [{"text": "📰 Read More", "url": link}]
     if trailer:
         row1.append({"text": "🎥 Trailer", "url": trailer})
-    row2 = [{"text": "🔗 Share", "url": "https://t.me/share/url?url=" + quote(link, safe="")}]
+    row2 = []
+    if comment_url:
+        row2.append({"text": "💬 Comments", "url": comment_url})
+    row2.append({"text": "🔗 Share", "url": "https://t.me/share/url?url=" + quote(link, safe="")})
     return {"inline_keyboard": [row1, row2]}
 
 
+_LINKED = {}
+
+
+async def has_discussion(session, chat_id) -> bool:
+    """Channel se discussion group linked hai? (tabhi comments chalte hain)"""
+    if chat_id not in _LINKED:
+        try:
+            data = await tg(session, "getChat", chat_id=chat_id)
+            _LINKED[chat_id] = bool(data["result"].get("linked_chat_id"))
+        except Exception as ex:
+            log.warning("getChat fail %s: %s", chat_id, ex)
+            return False
+        if not _LINKED[chat_id]:
+            log.warning("%s se discussion group linked nahi hai - Comments button nahi lagega", chat_id)
+    return _LINKED[chat_id]
+
+
+def comment_link(chat_id, msg_id) -> str:
+    c = str(chat_id)
+    if c.startswith("@"):
+        return f"https://t.me/{c[1:]}/{msg_id}?comment=1"
+    if c.startswith("-100"):
+        return f"https://t.me/c/{c[4:]}/{msg_id}?comment=1"
+    return ""
+
+
 async def send_to_chat(session, chat_id, caption, image, markup):
+    """Message bhejta hai aur message_id return karta hai."""
     if image and len(caption) <= 1024:
         try:
-            await tg(session, "sendPhoto", chat_id=chat_id, photo=image, caption=caption,
-                     parse_mode="HTML", reply_markup=markup)
-            return
+            d = await tg(session, "sendPhoto", chat_id=chat_id, photo=image, caption=caption,
+                         parse_mode="HTML", reply_markup=markup)
+            return d["result"]["message_id"]
         except Exception as ex:
             log.warning("sendPhoto failed, text fallback: %s", ex)
-    await tg(session, "sendMessage", chat_id=chat_id, text=caption, parse_mode="HTML",
-             reply_markup=markup, link_preview_options={"is_disabled": True})
+    d = await tg(session, "sendMessage", chat_id=chat_id, text=caption, parse_mode="HTML",
+                 reply_markup=markup, link_preview_options={"is_disabled": True})
+    return d["result"]["message_id"]
 
 
 async def prepare_post(session, item):
@@ -518,6 +558,8 @@ async def prepare_post(session, item):
     return {"ai": ai,
             "caption": build_caption(ai, item, info),
             "image": image,
+            "link": item["link"],
+            "trailer": (info or {}).get("trailer", ""),
             "markup": build_markup(item["link"], (info or {}).get("trailer", ""))}
 
 
@@ -525,10 +567,20 @@ async def publish(session, p) -> bool:
     ok = False
     for ch in CHANNEL_IDS:
         try:
-            await send_to_chat(session, ch, p["caption"], p["image"], p["markup"])
+            msg_id = await send_to_chat(session, ch, p["caption"], p["image"], p["markup"])
             ok = True
         except Exception as ex:
             log.error("Post to %s failed: %s", ch, ex)
+            continue
+        # post ke baad 💬 Comments button jodo (message_id ab pata hai)
+        try:
+            if await has_discussion(session, ch):
+                url = comment_link(ch, msg_id)
+                if url:
+                    await tg(session, "editMessageReplyMarkup", chat_id=ch, message_id=msg_id,
+                             reply_markup=build_markup(p["link"], p["trailer"], url))
+        except Exception as ex:
+            log.warning("Comments button add fail %s: %s", ch, ex)
     return ok
 
 
@@ -869,6 +921,27 @@ async def manual_run(request):
     return web.Response(text="started")
 
 
+async def keepalive():
+    """Render free plan 15 min idle par sleep ho jata hai -> khud ko ping karke jagaye rakhta hai."""
+    if not KEEPALIVE_URL:
+        return
+    try:
+        async with aiohttp.ClientSession() as s:
+            await s.get(KEEPALIVE_URL, timeout=aiohttp.ClientTimeout(total=20))
+    except Exception as ex:
+        log.warning("keepalive fail: %s", ex)
+
+
+async def catch_up():
+    """Bot restart/sleep ke baad: agar kaafi der se post nahi hui to turant ek cycle chalao."""
+    await asyncio.sleep(20)
+    row = db.execute("SELECT MAX(ts) FROM posts").fetchone()
+    last = row[0] or 0
+    if time.time() - last > CATCHUP_HOURS * 3600 and not in_quiet() and not cfg_paused():
+        log.info("Catch-up cycle (last post %.1fh pehle)", (time.time() - last) / 3600)
+        await run_cycle()
+
+
 async def main():
     global scheduler
     scheduler = AsyncIOScheduler(timezone=TIMEZONE)
@@ -878,6 +951,8 @@ async def main():
         scheduler.add_job(scheduled_weekly, CronTrigger(day_of_week=WEEKLY_DAY, hour=int(hh), minute=int(mm),
                                                         timezone=TIMEZONE),
                           id="weekly", misfire_grace_time=1800, coalesce=True)
+    if KEEPALIVE_URL:
+        scheduler.add_job(keepalive, "interval", minutes=10, id="keepalive")
     scheduler.add_job(cleanup_db, CronTrigger(hour=3, minute=0, timezone=TIMEZONE), id="cleanup")
     scheduler.start()
     log.info("Scheduler: %s (%s), %d posts/slot", ("every %dh" % cfg_every()) if cfg_every() else cfg_times(), TIMEZONE, cfg_count())
@@ -888,6 +963,7 @@ async def main():
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
 
+    spawn(catch_up())
     if ADMIN_IDS:
         spawn(poll_updates())
         async with aiohttp.ClientSession() as s:

@@ -34,3 +34,11 @@ Gemini se rewrite karke Telegram channel par post karta hai.
 
 ## Manual test
 `https://YOUR-APP.onrender.com/run?key=RUN_KEY`
+
+## v2.1 changes
+- **Latest news only**: sabse nayi news pehle (MAX_AGE_HOURS=12), bina date wali news skip.
+- **💬 Comments button**: har post ke neeche. Iske liye channel se *Discussion group* link karo
+  (Channel Settings -> Discussion). Group link na ho to button nahi lagta.
+- **Auto post**: har ghante (POST_EVERY_HOURS=1) + restart ke baad catch-up post.
+  Render free plan par bot khud ko har 10 min ping karta hai (RENDER_EXTERNAL_URL auto milta hai).
+  Pakka rakhne ke liye UptimeRobot se `https://<app>.onrender.com/` ko 5 min me ping karwa do.
