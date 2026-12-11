@@ -45,3 +45,11 @@ Gemini se rewrite karke Telegram channel par post karta hai.
   Render free plan par bot khud ko har 10 min ping karta hai (RENDER_EXTERNAL_URL auto milta hai).
   Pakka rakhne ke liye UptimeRobot se `https://<app>.onrender.com/` ko 5 min me ping karwa do.
 - **Upcoming only**: UPCOMING_ONLY=1 (default) - trailer/teaser/first look/release date/announcement wali news hi post hoti hai; box office/review skip. Telegram me `/upcoming on|off` se badlo.
+
+## v2.2 - LIVE mode (24x7 instant posting)
+- Kisi bhi feed/site par nayi news aate hi bot **turant post** karta hai: har `LIVE_EVERY_MIN` (default 5) minute me saari feeds check hoti hain.
+- 24 ghante chalta hai - **quiet hours ignore** hote hain. Sirf `/pause` se rukta hai.
+- Live me sirf `LIVE_MAX_AGE_HOURS` (default 3 ghante) tak ki fresh news aati hai, taaki purana backlog ek saath post na ho. Ek check me max `LIVE_MAX_PER_CHECK` (5) posts, baaki agle check me.
+- Telegram commands: `/live on|off`, `/liveevery 5`. `/live off` karne par purana hourly/fixed schedule wapas.
+- Admin ko report sirf tab aati hai jab kuch post/skip/fail hua (khali checks par spam nahi).
+- `LIVE_MODE=0` env se bhi band kar sakte ho.

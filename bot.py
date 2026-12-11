@@ -70,6 +70,9 @@ WEEKLY_TIME = os.getenv("WEEKLY_TIME", "09:00")
 DB_PATH = os.getenv("DB_PATH", "news.db")
 PORT = int(os.getenv("PORT", "10000"))
 RUN_KEY = os.getenv("RUN_KEY", "")
+# LIVE mode: har LIVE_EVERY_MIN minute me feeds check, nayi news milte hi turant post (24 ghante, quiet hours ignore)
+LIVE_MAX_AGE_HOURS = float(os.getenv("LIVE_MAX_AGE_HOURS", "3"))   # live me sirf itni fresh news (purana backlog flood na ho)
+LIVE_MAX_PER_CHECK = int(os.getenv("LIVE_MAX_PER_CHECK", "5"))     # ek check me max itni posts (baaki agle check me)
 
 if not CHANNEL_IDS:
     raise SystemExit("CHANNEL_ID ya CHANNEL_IDS set karo (.env)")
@@ -144,6 +147,19 @@ def cfg_every() -> int:
         return max(0, int(get_setting("every_hours", os.getenv("POST_EVERY_HOURS", "1"))))
     except ValueError:
         return 0
+
+
+def cfg_live() -> bool:
+    """Live mode: nayi news aate hi turant post (har few minute me check)."""
+    return get_setting("live", os.getenv("LIVE_MODE", "1")) == "1"
+
+
+def cfg_live_every() -> int:
+    """Live mode me feeds kitne minute me check ho (1-60)."""
+    try:
+        return min(60, max(1, int(get_setting("live_every_min", os.getenv("LIVE_EVERY_MIN", "5")))))
+    except ValueError:
+        return 5
 
 
 def _mins(t: str) -> int:
@@ -372,12 +388,12 @@ async def tmdb_lookup(session, movie: str):
 
 
 # ============================ FETCH + RANK NEWS ============================
-async def fetch_feed(session, name, url):
+async def fetch_feed(session, name, url, max_age_hours=None):
     try:
         async with session.get(url, headers=UA, timeout=aiohttp.ClientTimeout(total=20)) as r:
             raw = await r.read()
         feed = feedparser.parse(raw)
-        cutoff = time.time() - MAX_AGE_HOURS * 3600
+        cutoff = time.time() - (max_age_hours or MAX_AGE_HOURS) * 3600
         blacklist = cfg_blacklist()
         items = []
         for e in feed.entries:
@@ -402,8 +418,8 @@ async def fetch_feed(session, name, url):
         return []
 
 
-async def collect_candidates(session):
-    results = await asyncio.gather(*(fetch_feed(session, n, u) for n, u in cfg_feeds()))
+async def collect_candidates(session, max_age_hours=None):
+    results = await asyncio.gather(*(fetch_feed(session, n, u, max_age_hours) for n, u in cfg_feeds()))
     mixed = sorted(itertools.chain.from_iterable(results), key=rank_key, reverse=True)
     seen_titles = recent_titles()
     out = []
@@ -645,20 +661,20 @@ async def publish(session, p) -> bool:
 
 
 # ============================ MAIN JOB ============================
-async def run_cycle(limit=None, manual=False):
+async def run_cycle(limit=None, manual=False, live=False):
     if cfg_paused() and not manual:
         log.info("Paused, skipping scheduled cycle")
         return 0
     if run_lock.locked():
         log.info("Cycle already running, skip")
         return 0
-    limit = limit or cfg_count()
+    limit = limit or (LIVE_MAX_PER_CHECK if live else cfg_count())
     async with run_lock:
         posted = skipped = failed = attempts = 0
         errors = []
         async with aiohttp.ClientSession() as session:
-            candidates = await collect_candidates(session)
-            log.info("%d new candidates", len(candidates))
+            candidates = await collect_candidates(session, LIVE_MAX_AGE_HOURS if live else None)
+            log.info("%d new candidates%s", len(candidates), " (live)" if live else "")
             for item in candidates:
                 if posted >= limit or failed >= 5 or attempts >= limit * 4:
                     break
@@ -673,7 +689,7 @@ async def run_cycle(limit=None, manual=False):
                         record_post(item, prepared["ai"].get("category"))
                         posted += 1
                         log.info("Posted (%d/%d): %s", posted, limit, item["title"])
-                        await asyncio.sleep(8)
+                        await asyncio.sleep(3 if live else 8)
                     else:
                         failed += 1
                 except Exception as ex:
@@ -685,8 +701,11 @@ async def run_cycle(limit=None, manual=False):
                 summary += "\nLast error: " + errors[-1]
             if not candidates:
                 summary += "\nKoi nayi news nahi mili (feeds check karo)"
+            if live and not (posted or failed or skipped):
+                log.info("Live check: kuch naya nahi")   # har 5 min khali report admin ko spam na ho
+                return 0
             LAST_RUN.update(time=datetime.now(ZoneInfo(TIMEZONE)).strftime("%d %b %H:%M"), summary=summary)
-            await notify(session, "📊 Cycle report\n" + summary)
+            await notify(session, ("⚡ Live: " if live else "📊 Cycle report\n") + summary)
         log.info("Cycle done: %s", summary)
         return posted
 
@@ -696,6 +715,11 @@ async def scheduled_slot():
         log.info("Quiet hours, scheduled cycle skip")
         return
     await run_cycle()
+
+
+async def live_check():
+    """Live mode: quiet hours ignore, 24x7 chalta hai. Sirf /pause se ruke."""
+    await run_cycle(live=True)
 
 
 # ============================ WEEKLY RELEASES ============================
@@ -746,6 +770,10 @@ def apply_schedule():
     for job in scheduler.get_jobs():
         if job.id.startswith("slot_"):
             job.remove()
+    if cfg_live():
+        scheduler.add_job(live_check, "interval", minutes=cfg_live_every(), id="slot_live",
+                          max_instances=1, coalesce=True, misfire_grace_time=120, replace_existing=True)
+        return
     every = cfg_every()
     if every > 0:
         hour = "*" if every == 1 else f"*/{every}"
@@ -771,6 +799,8 @@ HELP = """🎬 Movie News Bot - Admin Commands
 /postnow [n] - abhi n posts karo
 /preview - next post ka preview (sirf aapko dikhega)
 /pause , /resume - auto-posting band / chalu
+/live on|off - LIVE mode: nayi news aate hi turant post (24 ghante)
+/liveevery 5 - live mode me har 5 minute me check (1-60)
 /setevery 1 - har 1 ghante posting (off = fixed times)
 /settimes 13:00,18:00 - fixed posting time
 /quiet 00:00-07:00 - is time posting band (off)
@@ -860,7 +890,7 @@ async def handle_update(session, u):
     elif cmd == "/status":
         state = "⏸ Paused" if cfg_paused() else "▶️ Running"
         await say(session, chat,
-                  f"📊 Status: {state}\nSchedule: {('Har %d ghante' % cfg_every()) if cfg_every() else ', '.join(cfg_times())}"
+                  f"📊 Status: {state}\nSchedule: {('⚡ LIVE - har %d min check, 24x7' % cfg_live_every()) if cfg_live() else (('Har %d ghante' % cfg_every()) if cfg_every() else ', '.join(cfg_times()))}"
                   f" ({TIMEZONE}) | Quiet: {get_setting('quiet', os.getenv('QUIET_HOURS', '')) or 'off'}\n"
                   f"Posts/slot: {cfg_count()} | Language: {cfg_lang()} | Model: {current_model()}\n"
                   f"Channels: {len(CHANNEL_IDS)} | Feeds: {len(cfg_feeds())}\n"
@@ -886,6 +916,19 @@ async def handle_update(session, u):
         set_setting("every_hours", "0")
         apply_schedule()
         await say(session, chat, f"✅ Times set: {', '.join(times)}\nNext: {next_runs()}")
+    elif cmd == "/live":
+        if arg.lower() not in ("on", "off"):
+            return await say(session, chat, "Format: /live on ya /live off (abhi: %s)" % ("on" if cfg_live() else "off"))
+        set_setting("live", "1" if arg.lower() == "on" else "0")
+        apply_schedule()
+        await say(session, chat, ("⚡ LIVE mode ON: har %d min me check, nayi news turant post (24x7)." % cfg_live_every())
+                  if cfg_live() else "LIVE mode OFF: purana schedule wapas.\nNext: " + next_runs())
+    elif cmd == "/liveevery":
+        if not (arg.isdigit() and 1 <= int(arg) <= 60):
+            return await say(session, chat, "Format: /liveevery 5 (minutes, 1 se 60)")
+        set_setting("live_every_min", arg)
+        apply_schedule()
+        await say(session, chat, f"✅ Live check ab har {arg} minute me.")
     elif cmd == "/setevery":
         if arg.lower() == "off":
             set_setting("every_hours", "0")
@@ -1010,6 +1053,8 @@ async def catch_up():
     await asyncio.sleep(20)
     row = db.execute("SELECT MAX(ts) FROM posts").fetchone()
     last = row[0] or 0
+    if cfg_live():
+        return   # live job khud 1-2 minute me chal jayegi
     if time.time() - last > CATCHUP_HOURS * 3600 and not in_quiet() and not cfg_paused():
         log.info("Catch-up cycle (last post %.1fh pehle)", (time.time() - last) / 3600)
         await run_cycle()
@@ -1028,7 +1073,7 @@ async def main():
         scheduler.add_job(keepalive, "interval", minutes=10, id="keepalive")
     scheduler.add_job(cleanup_db, CronTrigger(hour=3, minute=0, timezone=TIMEZONE), id="cleanup")
     scheduler.start()
-    log.info("Scheduler: %s (%s), %d posts/slot", ("every %dh" % cfg_every()) if cfg_every() else cfg_times(), TIMEZONE, cfg_count())
+    log.info("Scheduler: %s (%s), %d posts/slot", ("LIVE every %dmin" % cfg_live_every()) if cfg_live() else (("every %dh" % cfg_every()) if cfg_every() else cfg_times()), TIMEZONE, cfg_count())
 
     app = web.Application()
     app.add_routes([web.get("/", health), web.get("/run", manual_run)])
