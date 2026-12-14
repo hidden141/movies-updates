@@ -434,6 +434,14 @@ async def collect_candidates(session, max_age_hours=None):
 
 
 # ============================ AI REWRITE ============================
+class GeminiBusy(Exception):
+    pass
+
+
+MODEL_COOLDOWN = {}   # model -> unix time jab tak skip karna hai
+DEAD_MODELS = set()   # 404 wale models
+
+
 async def rewrite(session, item):
     prompt = f"""You are the editor of a Telegram movie news channel.
 Write in {cfg_lang()}. Rewrite the news below COMPLETELY in your own words (never copy sentences).
@@ -451,38 +459,62 @@ Return ONLY valid JSON:
 TITLE: {item['title']}
 SUMMARY: {item['summary']}
 """
+    now = time.time()
+    order = []
+    for m in [current_model(), GEMINI_MODEL] + MODEL_CHAIN:
+        if m not in order and m not in DEAD_MODELS:
+            order.append(m)
+    ready = [m for m in order if MODEL_COOLDOWN.get(m, 0) <= now]
+    if not ready:
+        wait = int(min(MODEL_COOLDOWN.get(m, 0) for m in order) - now)
+        raise GeminiBusy(f"Sab Gemini models cooldown me hain (~{max(wait, 1)}s baad try hoga)")
     last = None
-    tried = set()
-    for attempt in range(7):
-        model = current_model()
-        tried.add(model)
-        try:
-            async with session.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                headers={"x-goog-api-key": GEMINI_API_KEY},
-                json={"contents": [{"parts": [{"text": prompt}]}],
-                      "generationConfig": {"responseMimeType": "application/json", "temperature": 0.7}},
-                timeout=aiohttp.ClientTimeout(total=60),
-            ) as r:
-                data = await r.json(content_type=None)
-            if "candidates" not in data:
-                err = data.get("error") or {}
-                msg = str(err.get("message", ""))
-                if err.get("code") == 404 or "no longer available" in msg:
-                    nxt = next((m for m in [GEMINI_MODEL] + MODEL_CHAIN if m not in tried), None)
-                    if nxt:
-                        log.warning("Model %s unavailable, switching to %s", model, nxt)
-                        set_setting("gemini_model", nxt)
-                        continue
-                raise RuntimeError("Gemini: " + str(data)[:300])
-            text = data["candidates"][0]["content"]["parts"][0]["text"]
-            text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
-            obj = json.loads(text)
-            return obj[0] if isinstance(obj, list) else obj
-        except Exception as ex:
-            last = ex
-            await asyncio.sleep(3 * (attempt + 1))
-    raise last
+    for model in ready:
+        for attempt in range(2):          # same model par sirf 1 retry
+            try:
+                async with session.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                    headers={"x-goog-api-key": GEMINI_API_KEY},
+                    json={"contents": [{"parts": [{"text": prompt}]}],
+                          "generationConfig": {"responseMimeType": "application/json", "temperature": 0.7}},
+                    timeout=aiohttp.ClientTimeout(total=60),
+                ) as r:
+                    data = await r.json(content_type=None)
+                if "candidates" not in data:
+                    err = data.get("error") or {}
+                    code = err.get("code")
+                    msg = str(err.get("message", ""))
+                    last = RuntimeError("Gemini: " + str(data)[:300])
+                    if code == 404 or "no longer available" in msg:
+                        DEAD_MODELS.add(model)
+                        log.warning("Model %s unavailable, trying next", model)
+                        break
+                    if code == 429:
+                        # quota khatam: is model ko kuch der rest do, agle model par jao
+                        m = re.search(r"retry in ([\d.]+)s", msg)
+                        daily = "PerDay" in str(data) or "per day" in msg.lower()
+                        cd = 3600 if daily else (float(m.group(1)) + 2 if m else 90)
+                        MODEL_COOLDOWN[model] = time.time() + cd
+                        log.warning("Model %s quota hit (429), cooldown %ds, trying next", model, cd)
+                        break
+                    if code in (500, 503, 504) or err.get("status") in ("UNAVAILABLE", "INTERNAL"):
+                        if attempt == 0:
+                            await asyncio.sleep(4)
+                            continue
+                        MODEL_COOLDOWN[model] = time.time() + 120
+                        log.warning("Model %s overloaded (%s), trying next", model, code)
+                        break
+                    raise last
+                text = data["candidates"][0]["content"]["parts"][0]["text"]
+                text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
+                obj = json.loads(text)
+                return obj[0] if isinstance(obj, list) else obj
+            except (asyncio.TimeoutError, aiohttp.ClientError) as ex:
+                last = ex
+                await asyncio.sleep(3)
+            except (KeyError, IndexError, ValueError) as ex:   # bad/empty JSON: ek baar aur
+                last = ex
+    raise GeminiBusy(str(last)[:200] if last else "Gemini unavailable")
 
 
 # ============================ TELEGRAM ============================
@@ -692,6 +724,11 @@ async def run_cycle(limit=None, manual=False, live=False):
                         await asyncio.sleep(3 if live else 8)
                     else:
                         failed += 1
+                except GeminiBusy as ex:
+                    failed += 1
+                    errors.append(str(ex)[:150])
+                    log.warning("Gemini busy, cycle stop (agli baar retry): %s", ex)
+                    break
                 except Exception as ex:
                     failed += 1
                     errors.append(str(ex)[:150])
